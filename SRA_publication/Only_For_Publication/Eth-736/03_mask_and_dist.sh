@@ -32,11 +32,65 @@ RESBED="${BASE}/ref/h37rv_resistance.bed"
 mkdir -p "$CORE_DIR"
 cd "$CORE_DIR"
 
-for t in snippy-core snp-dists; do
-    command -v "$t" >/dev/null || { echo "ERROR: $t not on PATH."; \
-        echo "Activate an env that provides snippy 4.6.0 and snp-dists 0.8.2, or set"; \
-        echo "SNIPPY_ENV and re-submit."; exit 1; }
-done
+# ---- resolve snippy-core and snp-dists -------------------------------------------
+# Bactopia runs everything inside Singularity containers, so the host conda env has
+# neither tool. Reuse the SAME images Bactopia already pulled: identical versions to the
+# run that produced these calls, and nothing to install. Falls back to PATH if the tools
+# happen to be available, and to an explicit override if you point at your own images.
+CACHE="${NXF_SINGULARITY_CACHEDIR:-/scratch/ma95362/singularity_cache}"
+SING=""
+for c in singularity apptainer; do command -v "$c" >/dev/null && { SING="$c"; break; }; done
+# bind only paths that exist; binding a missing path makes singularity fail outright
+BINDS=()
+for d in /scratch /work /lustre "$HOME"; do [[ -d "$d" ]] && BINDS+=(-B "$d"); done
+
+find_img () {   # $1 = case-insensitive name fragment
+    find "$CACHE" -maxdepth 2 \( -iname "*$1*.img" -o -iname "*$1*.sif" \) 2>/dev/null \
+        | sort | tail -1
+}
+
+resolve () {    # $1 = executable, $2 = image fragment, $3 = name of the array to fill
+    local exe="$1" frag="$2" arr="$3" img=""
+    if command -v "$exe" >/dev/null; then
+        eval "$arr=( \"$exe\" )"
+        echo "  $exe -> host PATH ($(command -v "$exe"))"
+        return 0
+    fi
+    [[ -n "$SING" ]] || { echo "  $exe -> NOT FOUND (no singularity/apptainer either)"; return 1; }
+    img=$(find_img "$frag")
+    [[ -n "$img" ]] || { echo "  $exe -> NOT FOUND (no *$frag* image in $CACHE)"; return 1; }
+    eval "$arr=( \"$SING\" exec ${BINDS[*]} \"$img\" \"$exe\" )"
+    echo "  $exe -> $SING exec $(basename "$img")"
+    return 0
+}
+
+echo "resolving tools (binds: ${BINDS[*]:-none})"
+resolve snippy-core snippy   SNIPPY_CORE || MISSING=1
+# snp-dists may have its own image, or ship inside the snippy container
+resolve snp-dists  snp-dists SNPDISTS || resolve snp-dists snippy SNPDISTS || MISSING=1
+if [[ "${MISSING:-0}" == "1" ]]; then
+    echo
+    echo "ERROR: could not resolve snippy-core and/or snp-dists."
+    echo "       Images searched in: $CACHE"
+    ls -1 "$CACHE" 2>/dev/null | head -20
+    echo
+    echo "       Options:"
+    echo "       1) point at the cache explicitly:"
+    echo "            sbatch --export=ALL,NXF_SINGULARITY_CACHEDIR=/path/to/cache 03_mask_and_dist.sh"
+    echo "       2) or build a small env once on the login node:"
+    echo "            mamba create -y -n snippy -c conda-forge -c bioconda snippy snp-dists"
+    echo "          then change 'source activate bactopia4' near the top to 'source activate snippy'."
+    echo "          NOTE: this may resolve a different snippy version than the run used --"
+    echo "          record whichever version you end up with for the Methods section."
+    exit 1
+fi
+
+# Record the versions: the manuscript has to state them, and they must match the run.
+echo
+echo "versions:"
+"${SNIPPY_CORE[@]}" --version 2>&1 | head -2 | sed 's/^/  /' || true
+"${SNPDISTS[@]}"    -v        2>&1 | head -2 | sed 's/^/  /' || true
+echo
 for f in "$REF" "$MASK"; do
     [[ -s "$f" ]] || { echo "ERROR: missing: $f"; exit 1; }
 done
@@ -48,8 +102,29 @@ if [[ ${#DIRS[@]} -eq 0 ]]; then
     mapfile -t DIRS < <(find "$SNIPPY_OUT" -mindepth 1 -maxdepth 3 -type d \
         -exec test -e '{}/snps.vcf' \; -print | sort)
 fi
-echo "per-sample snippy directories found: ${#DIRS[@]}   (expected 763)"
+EXPECT="${EXPECT_SAMPLES:-763}"
+echo "per-sample snippy directories found: ${#DIRS[@]}   (expected ${EXPECT})"
 [[ ${#DIRS[@]} -ge 2 ]] || { echo "ERROR: need >=2 snippy dirs; check SNIPPY_OUT=$SNIPPY_OUT"; exit 1; }
+
+# A core alignment built from a PARTIAL set looks completely normal and is completely
+# wrong: the core shrinks to whatever those isolates share, every distance changes, and
+# nothing downstream can tell. So refuse unless the count is exact.
+if [[ ${#DIRS[@]} -ne "$EXPECT" ]]; then
+    echo
+    echo "ERROR: expected ${EXPECT} isolates but found ${#DIRS[@]}."
+    echo "       If 01_run_snippy.sh (or the array job) is still running, WAIT -- a core"
+    echo "       alignment from a partial set is silently wrong, not merely incomplete."
+    echo
+    echo "       Check progress:"
+    echo "         squeue --me"
+    echo "         find \"$SNIPPY_OUT\" -mindepth 1 -maxdepth 3 -type d \\"
+    echo "             -exec test -e '{}/snps.aligned.fa' \\; -print | wc -l"
+    echo
+    echo "       If the difference is deliberate (e.g. you dropped isolates on purpose),"
+    echo "       re-submit with the expected count set explicitly:"
+    echo "         sbatch --export=ALL,EXPECT_SAMPLES=${#DIRS[@]} 03_mask_and_dist.sh"
+    exit 1
+fi
 printf '%s\n' "${DIRS[@]}" > "${CORE_DIR}/snippy_dirs.txt"
 
 # ---- seqid cross-check: a mask whose contig name does not match the reference -------
@@ -95,17 +170,19 @@ echo
 
 # ---- A: unmasked --------------------------------------------------------------
 echo "=== A: unmasked core ==="
-snippy-core --ref "$REF" --prefix coreA_unmasked "${DIRS[@]}"
+"${SNIPPY_CORE[@]}" --ref "$REF" --prefix coreA_unmasked "${DIRS[@]}"
 
 # ---- B: repetitive mask -------------------------------------------------------
 echo "=== B: repetitive-masked core ==="
-snippy-core --ref "$REF" --mask "$MASK" --mask-char X --prefix coreB_masked "${DIRS[@]}"
+"${SNIPPY_CORE[@]}" --ref "$REF" --mask "$MASK" --mask-char X \
+    --prefix coreB_masked "${DIRS[@]}"
 
 # ---- C: repetitive + resistance ----------------------------------------------
 if [[ -s "$RESBED" ]]; then
     cat "$MASK" "$RESBED" | sort -k1,1 -k2,2n > combined_mask.bed
     echo "=== C: repetitive + resistance-masked core ==="
-    snippy-core --ref "$REF" --mask combined_mask.bed --mask-char X --prefix coreC_masked_res "${DIRS[@]}"
+    "${SNIPPY_CORE[@]}" --ref "$REF" --mask combined_mask.bed --mask-char X \
+        --prefix coreC_masked_res "${DIRS[@]}"
 else
     echo "NOTE: $RESBED absent -- skipping analysis C"
 fi
@@ -114,8 +191,8 @@ fi
 for p in coreA_unmasked coreB_masked coreC_masked_res; do
     [[ -s "${p}.aln" ]] || continue
     echo "=== snp-dists: ${p} ==="
-    snp-dists -q    "${p}.aln" > "${p}.snp_dists.tsv"
-    snp-dists -q -m "${p}.aln" > "${p}.snp_dists.molten.tsv" 2>/dev/null || true
+    "${SNPDISTS[@]}" -q    "${p}.aln" > "${p}.snp_dists.tsv"
+    "${SNPDISTS[@]}" -q -m "${p}.aln" > "${p}.snp_dists.molten.tsv" 2>/dev/null || true
     echo "   sites in alignment: $(awk 'NR==2{print length($0)}' "${p}.aln")"
 done
 
