@@ -14,7 +14,10 @@ set -euo pipefail
 module load Mamba/23.11.0-0
 source activate bactopia4
 export PYTHONNOUSERSITE=1
-module load Apptainer      # no "|| true" here, so a missing module stops the job
+# Singularity is installed on compute nodes (no module needed); stop if it's missing
+command -v singularity >/dev/null || command -v apptainer >/dev/null \
+  || { echo "ERROR: singularity/apptainer not found on $(hostname)"; exit 1; }
+echo "Container runtime: $(command -v singularity || command -v apptainer)"
 export NXF_SINGULARITY_CACHEDIR=/scratch/ma95362/singularity_cache
 
 BASE=/scratch/ma95362/Bio_project_publication/Mtb_Multiple_BioProjects
