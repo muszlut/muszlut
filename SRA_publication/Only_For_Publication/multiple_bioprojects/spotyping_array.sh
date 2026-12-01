@@ -1,72 +1,121 @@
 #!/bin/bash
 #SBATCH --job-name=spotyping
 #SBATCH --partition=batch
+#SBATCH --nodes=1
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=2
-#SBATCH --mem=8G
-#SBATCH --time=02:00:00
-#SBATCH --output=/scratch/ma95362/Bio_project_publication/Mtb_Multiple_BioProjects/logs/spotyping/spot_%A_%a.out
-#SBATCH --error=/scratch/ma95362/Bio_project_publication/Mtb_Multiple_BioProjects/logs/spotyping/spot_%A_%a.err
-#SBATCH --array=1-1804%100
-# ^ upper bound = number of lines in keep.txt (wc -l < keep.txt)
+#SBATCH --cpus-per-task=32
+#SBATCH --mem=64G
+#SBATCH --time=2-00:00:00
+#SBATCH --output=/scratch/ma95362/Bio_project_publication/Mtb_Multiple_BioProjects/logs/spotyping.%j.out
+#SBATCH --error=/scratch/ma95362/Bio_project_publication/Mtb_Multiple_BioProjects/logs/spotyping.%j.err
+#SBATCH --mail-type=END,FAIL
+#SBATCH --mail-user=ma95362@uga.edu
 
-# ---------------------------------------------------------------------------
-# In-silico spoligotyping with SpoTyping (spotyping3 v3.0, Python 3 port of
-# SpoTyping v2.1; Xia et al. 2016, Genome Med 8:19). One array task per sample.
-#   reads : results_singularity/<sample>/main/qc/<sample>_R1/_R2.fastq.gz (or SE)
-#   GCA_* : results_singularity/<sample>/main/assembler/<sample>.fna.gz  (--seq)
-#   out   : spotyping/per_sample/<sample>.spoligo.txt
-# ---------------------------------------------------------------------------
-set -euo pipefail
+# ============================================================
+# In-silico spoligotyping of ALL Bactopia samples with SpoTyping
+# (spotyping3 v3.0; Xia et al. 2016, Genome Med 8:19)
+#
+#   reads : results_singularity/<sample>/main/qc/<sample>_R1/_R2.fastq.gz
+#           or <sample>.fastq.gz (single-end)
+#   GCA_* : results_singularity/<sample>/main/assembler/<sample>.fna.gz (--seq)
+#           (their main/qc reads are simulated by Bactopia, so not used)
+#
+# Output:
+#   spotyping/per_sample/<sample>.spoligo.txt   one result per sample
+#   spotyping/spotyping_all.tsv                 merged: sample, binary, octal
+#   spotyping/failed_samples.txt                samples with no result
+#
+# Safe to resubmit: finished samples are skipped.
+# ============================================================
+set -uo pipefail
 
-BASE_DIR=/scratch/ma95362/Bio_project_publication/Mtb_Multiple_BioProjects
-BACTOPIA=${BASE_DIR}/results_singularity
-OUTDIR=${BASE_DIR}/spotyping
-PER=${OUTDIR}/per_sample
-SAMPLES=${OUTDIR}/keep.txt
-
+# ---------- 1. Environment ----------
 module load Mamba/23.11.0-0
 source activate spotyping
 export PYTHONNOUSERSITE=1
+export PYTHONWARNINGS="ignore::SyntaxWarning"
 
-SPOT=$(command -v SpoTyping.py || command -v SpoTyping || command -v spotyping || true)
-[[ -n "$SPOT" ]] || { echo "ERROR: SpoTyping executable not found in env"; exit 1; }
+# ---------- 2. Paths ----------
+BASE_DIR=/scratch/ma95362/Bio_project_publication/Mtb_Multiple_BioProjects
+export BACTOPIA=${BASE_DIR}/results_singularity
+export OUTDIR=${BASE_DIR}/spotyping
+export PER=${OUTDIR}/per_sample
+export TMPROOT=${OUTDIR}/tmp
+export LOGDIR=${OUTDIR}/sample_logs
+mkdir -p "$PER" "$TMPROOT" "$LOGDIR"
 
-SAMPLE=$(sed -n "${SLURM_ARRAY_TASK_ID}p" "$SAMPLES")
-[[ -n "$SAMPLE" ]] || { echo "No sample for task ${SLURM_ARRAY_TASK_ID}"; exit 0; }
+PARALLEL=16      # samples run at the same time (2 CPUs each on 32 cores)
 
-mkdir -p "$PER"
-OUTNAME=${SAMPLE}.spoligo.txt
+# ---------- 3. Sample list (every sample folder) ----------
+SAMPLES=${OUTDIR}/all_samples.txt
+find "$BACTOPIA" -mindepth 1 -maxdepth 1 -type d \
+     ! -name bactopia-runs ! -name work ! -name '.*' \
+     -printf '%f\n' | sort > "$SAMPLES"
 
-# skip finished samples, so a resubmission only reruns failures
-if [[ -s "${PER}/${OUTNAME}" ]]; then
-    echo "${SAMPLE}: already done"; exit 0
-fi
+echo "=========================================="
+echo "SpoTyping : $(command -v SpoTyping.py)"
+echo "Samples   : $(wc -l < "$SAMPLES")"
+echo "Started   : $(date)"
+echo "=========================================="
 
-QC=${BACTOPIA}/${SAMPLE}/main/qc
-ASM=${BACTOPIA}/${SAMPLE}/main/assembler/${SAMPLE}.fna.gz
+# ---------- 4. One sample ----------
+spot_one() {
+    local S=$1
+    local OUT=${S}.spoligo.txt
+    [[ -s "${PER}/${OUT}" ]] && return 0          # already done
 
-# private scratch folder per task (SpoTyping writes temporary BLAST files)
-WORK=${TMPDIR:-/tmp}/spot_${SLURM_ARRAY_JOB_ID}_${SLURM_ARRAY_TASK_ID}
-mkdir -p "$WORK"
-trap 'rm -rf "$WORK"' EXIT
-cd "$WORK"
+    local QC=${BACTOPIA}/${S}/main/qc
+    local ASM=${BACTOPIA}/${S}/main/assembler/${S}.fna.gz
+    local W=${TMPROOT}/${S}
+    local LOG=${LOGDIR}/${S}.log
+    rm -rf "$W"; mkdir -p "$W"; cd "$W" || return 1
 
-# Inputs are decompressed first, so it does not matter whether this
-# SpoTyping build reads .gz directly.
-if [[ -s "${QC}/${SAMPLE}_R1.fastq.gz" && -s "${QC}/${SAMPLE}_R2.fastq.gz" ]]; then
-    zcat "${QC}/${SAMPLE}_R1.fastq.gz" > R1.fastq
-    zcat "${QC}/${SAMPLE}_R2.fastq.gz" > R2.fastq
-    "$SPOT" R1.fastq R2.fastq --noQuery -O "$PER" -o "$OUTNAME"
-elif [[ -s "${QC}/${SAMPLE}.fastq.gz" ]]; then
-    zcat "${QC}/${SAMPLE}.fastq.gz" > R1.fastq
-    "$SPOT" R1.fastq --noQuery -O "$PER" -o "$OUTNAME"
-elif [[ -s "$ASM" ]]; then
-    zcat "$ASM" > assembly.fasta
-    "$SPOT" --seq assembly.fasta --noQuery -O "$PER" -o "$OUTNAME"
-else
-    echo "ERROR: no reads or assembly for $SAMPLE"; exit 1
-fi
+    # inputs are decompressed first so .gz support does not matter.
+    # GCA_* samples: Bactopia only has SIMULATED reads for these, so the
+    # original assembly is typed directly with --seq instead.
+    if [[ "$S" == GCA_* ]]; then
+        if [[ -s "$ASM" ]]; then
+            zcat "$ASM" > assembly.fasta
+            SpoTyping.py --seq assembly.fasta --noQuery -O "$PER" -o "$OUT" > "$LOG" 2>&1
+        else
+            echo "no assembly found at $ASM" > "$LOG"
+        fi
+    elif [[ -s "${QC}/${S}_R1.fastq.gz" && -s "${QC}/${S}_R2.fastq.gz" ]]; then
+        zcat "${QC}/${S}_R1.fastq.gz" > R1.fastq
+        zcat "${QC}/${S}_R2.fastq.gz" > R2.fastq
+        SpoTyping.py R1.fastq R2.fastq --noQuery -O "$PER" -o "$OUT" > "$LOG" 2>&1
+    elif [[ -s "${QC}/${S}.fastq.gz" ]]; then
+        zcat "${QC}/${S}.fastq.gz" > R1.fastq
+        SpoTyping.py R1.fastq --noQuery -O "$PER" -o "$OUT" > "$LOG" 2>&1
+    else
+        echo "no reads found in $QC" > "$LOG"
+    fi
 
-echo "${SAMPLE}: done"
-cat "${PER}/${OUTNAME}"
+    cd "$TMPROOT"; rm -rf "$W"
+    if [[ -s "${PER}/${OUT}" ]]; then echo "OK    $S"; else echo "FAIL  $S"; fi
+}
+export -f spot_one
+
+# ---------- 5. Run all samples in parallel ----------
+xargs -a "$SAMPLES" -P "$PARALLEL" -I{} bash -c 'spot_one "$@"' _ {}
+
+# ---------- 6. Merge results ----------
+MERGED=${OUTDIR}/spotyping_all.tsv
+FAILED=${OUTDIR}/failed_samples.txt
+printf "sample\tbinary\toctal\n" > "$MERGED"
+: > "$FAILED"
+while read -r S; do
+    F=${PER}/${S}.spoligo.txt
+    if [[ -s "$F" ]]; then
+        tail -n 1 "$F" | awk -v s="$S" -F'\t' '{print s"\t"$2"\t"$3}' >> "$MERGED"
+    else
+        echo "$S" >> "$FAILED"
+    fi
+done < "$SAMPLES"
+
+echo "=========================================="
+echo "Finished  : $(date)"
+echo "Typed     : $(( $(wc -l < "$MERGED") - 1 )) of $(wc -l < "$SAMPLES")"
+echo "Failed    : $(wc -l < "$FAILED")  (see $FAILED and $LOGDIR)"
+echo "Table     : $MERGED"
+echo "=========================================="
