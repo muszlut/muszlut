@@ -33,12 +33,22 @@ BASE_DIR="/scratch/ma95362/Bio_project_publication/Mtb_Multiple_BioProjects"
 RESULT_DIR="${BASE_DIR}/results_singularity"
 WORK_DIR="${BASE_DIR}/work_snippy"
 TOOLS_CONFIG="${BASE_DIR}/mtb_tools.config"
-INCLUDE="${BASE_DIR}/QC/include_snippy.txt"   # 1,760 samples (strict QC)
+INCLUDE="${BASE_DIR}/QC/include_snippy.txt"     # 1,760 = include_pangenome.txt without H37Rv
 REF_GBK="/scratch/ma95362/gbk/ncbi_dataset/data/GCF_000195955.2/genomic.gbk"   # H37Rv (GCF_000195955.2)
 MASK_BED="/scratch/ma95362/Eth_dataset_763/ref/h37rv_mask.bed"   # set to "" to skip masking
 
+# Where Nextflow is launched from, and which earlier run to resume.
+# The first Snippy run was launched from BASE_DIR, so its cache lives in
+# BASE_DIR/.nextflow. Launching from there and resuming THAT session by its
+# ID reuses all finished per-sample Snippy jobs; only snippy-core,
+# SNP distances and the tree are redone for the new sample list.
+# Giving the session ID explicitly avoids picking up another tool's run.
+LAUNCH_DIR="${BASE_DIR}"
+RESUME_SESSION="ef93b53c-4bd2-488d-b49d-c54e9e9fd090"   # first Snippy run (include_strict.txt)
 mkdir -p "$WORK_DIR" "${BASE_DIR}/logs"
-cd "$BASE_DIR"
+cd "$LAUNCH_DIR"
+RESUME_OPT=(-resume)
+[[ -n "$RESUME_SESSION" ]] && RESUME_OPT=(-resume "$RESUME_SESSION")
 
 # Nextflow config for the Bactopia tools. Unlike mtb_custom.config (12 h
 # per step), the whole-dataset steps here (core alignment, Panaroo,
@@ -83,9 +93,15 @@ has_opt() { grep -qE -- "--$1([^A-Za-z_]|$)" <<<"$HELP"; }
 
 EXTRA=()
 has_opt skip_recombination && EXTRA+=(--skip_recombination)
+# Bactopia 4.1 names the mask option --snippy_core_mask (applied in
+# snippy-core). Mask character N (default X is not a standard DNA code
+# and some tree programs reject it).
 if [[ -n "$MASK_BED" ]]; then
-    if has_opt mask; then EXTRA+=(--mask "$MASK_BED")
-    else echo "WARNING: --mask not available in this version; not masking"; fi
+    if has_opt snippy_core_mask; then
+        EXTRA+=(--snippy_core_mask "$MASK_BED" --snippy_core_mask_char N)
+    else
+        echo "ERROR: --snippy_core_mask not available; refusing to build an unmasked alignment"; exit 1
+    fi
 fi
 
 echo "=========================================="
@@ -93,6 +109,7 @@ echo "Bactopia version : $(bactopia --version)"
 echo "Samples included : $(wc -l < "$INCLUDE")"
 echo "Reference        : $REF_GBK"
 echo "Extra options    : ${EXTRA[*]:-none}"
+echo "Resume           : ${RESUME_OPT[*]}"
 echo "=========================================="
 
 # ============================================================
@@ -114,7 +131,7 @@ if bactopia \
     -w "$WORK_DIR" \
     -c "$TOOLS_CONFIG" \
     -profile singularity \
-    -resume
+    "${RESUME_OPT[@]}"
 then
     RUN=$(ls -td "${RESULT_DIR}"/bactopia-runs/snippy-* 2>/dev/null | head -n 1 || true)
     echo "=========================================="
