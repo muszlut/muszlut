@@ -33,7 +33,7 @@ BASE_DIR="/scratch/ma95362/Bio_project_publication/Mtb_Multiple_BioProjects"
 RESULT_DIR="${BASE_DIR}/results_singularity"
 WORK_DIR="${BASE_DIR}/work_pangenome"
 TOOLS_CONFIG="${BASE_DIR}/mtb_tools.config"
-INCLUDE="${BASE_DIR}/QC/include_strict_withH37Rv.txt"   # 1,768 samples (strict QC + H37Rv)
+INCLUDE="${BASE_DIR}/QC/include_pangenome.txt"   # 1,761 samples (strict QC + H37Rv)
 TRAITS=""       # optional: trait table (CSV) for Scoary GWAS; leave empty for now
 
 # Each tool is launched from its OWN folder, so it gets its own .nextflow
