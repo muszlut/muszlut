@@ -1,12 +1,12 @@
 #!/bin/bash
-#SBATCH --job-name=Eth763_tbp
+#SBATCH --job-name=Eth756_tbp
 #SBATCH --partition=batch
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=32G
 #SBATCH --time=2-00:00:00
-#SBATCH --array=1-763%40
+#SBATCH --array=1-756%40
 #SBATCH --output=/scratch/ma95362/Eth_dataset_763/tbprofiler_run/logs/log.%A_%a.out
 #SBATCH --error=/scratch/ma95362/Eth_dataset_763/tbprofiler_run/logs/log.%A_%a.err
 #SBATCH --mail-type=END,FAIL
@@ -15,14 +15,15 @@
 # Create the log dir BEFORE submitting or Slurm cannot write the logs:
 #   mkdir -p /scratch/ma95362/Eth_dataset_763/tbprofiler_run/logs
 #
-# Re-runs TBProfiler over the whole dataset with ONE recorded version of the
+# Re-runs TBProfiler over the 756 ANALYSIS isolates -- substitutions and
+# exclusions applied -- with ONE recorded version of the
 # tool and ONE recorded edition of the WHO mutation catalogue, so that every
 # resistance number in the manuscript can be attributed to a single reference.
 # The original run's catalogue edition was never written down; a reviewer will
 # ask, and "whatever was current" is not an answer.
 #
 # What this produces that the old collate table does not:
-#   eth763.variants.txt  - one row per isolate x variant, WITH the catalogue
+#   eth756.variants.txt  - one row per isolate x variant, WITH the catalogue
 #                          confidence grade and the "other" (non-DR) variants.
 #                          The old table carried only the per-drug summary
 #                          strings, so uncertain-significance calls could not
@@ -50,7 +51,6 @@ RUN_DIR="${BASE}/tbprofiler_run"
 OUT_DIR="${RUN_DIR}/results"          # tb-profiler writes results/ + vcf/ + bam/
 MANIFEST="${RUN_DIR}/samples.fofn"    # sample<TAB>r1<TAB>r2   (built in step 4)
 FOFN_SRC="${BASE}/bactopia_run/samples.fofn"   # the FOFN bactopia prepare made
-KEEP_LIST="${BASE}/analysis/keep_756.txt"      # optional; collate is subset after
 
 mkdir -p "$OUT_DIR" "${RUN_DIR}/logs"
 cd "$RUN_DIR"
@@ -73,20 +73,62 @@ cd "$RUN_DIR"
 } | tee "${RUN_DIR}/VERSIONS.txt"
 
 # ============================================================
-# 4. Build the manifest once (array task 1 or collate-only run)
+# 4. Build the manifest -- WITH the substitutions and exclusions
 # ============================================================
+# This is the step that matters. The original Bactopia FOFN points at the
+# July-2025 redo reads for P35R, P51R and P171R. Those are the contaminated
+# read sets. The genomic analysis replaced them with the earlier clean rounds
+# and renamed the isolates P35, P51, P171; the TBProfiler table never was
+# replaced, so every resistance call for those three still comes from a mixed
+# specimen. Profiling from the raw FOFN would reproduce that error.
+#
+# Substituted (clean earlier round, staged in Eth_repeat_check):
+#     P35R   -> P35_first    renamed P35
+#     P51R   -> P51_second   renamed P51
+#     P171R  -> P171_first   renamed P171
+# Excluded (no earlier round exists; redo-only, or public single deposit):
+#     P56R P67R P86R E12R  ERR7737851 ERR7737906 ERR7737694
+
+REPEAT_DIR="/scratch/ma95362/Eth_repeat_check"
+EXCLUDE_RE='^(P56R|P67R|P86R|E12R|ERR7737851|ERR7737906|ERR7737694)\t'
+
 if [[ ! -s "$MANIFEST" ]]; then
-    if [[ -s "$FOFN_SRC" ]]; then
-        # bactopia FOFN: sample runtype r1 r2 ... -> keep sample, r1, r2
-        awk -F'\t' 'NR>1 && $3!="" {print $1"\t"$3"\t"$4}' "$FOFN_SRC" > "$MANIFEST"
-    else
+    [[ -s "$FOFN_SRC" ]] || {
         echo "ERROR: no manifest and no bactopia FOFN at $FOFN_SRC" >&2
         echo "       build it as: sample<TAB>read1<TAB>read2" >&2
         exit 1
-    fi
+    }
+    # bactopia FOFN: sample runtype r1 r2 ... -> keep sample, r1, r2
+    awk -F'\t' 'NR>1 && $3!="" {print $1"\t"$3"\t"$4}' "$FOFN_SRC" \
+        > "${MANIFEST}.raw"
+
+    # drop the seven exclusions, and the three redo read sets being replaced
+    grep -Ev "$EXCLUDE_RE" "${MANIFEST}.raw" \
+        | grep -Ev '^(P35R|P51R|P171R)\t' > "$MANIFEST"
+
+    # add the substitutes under their analysis names
+    for pair in "P35:P35_first" "P51:P51_second" "P171:P171_first"; do
+        NEW="${pair%%:*}"; STAGED="${pair##*:}"
+        R1=$(ls "${REPEAT_DIR}"/*"${STAGED}"*_1.f*q.gz 2>/dev/null | head -1)
+        R2=$(ls "${REPEAT_DIR}"/*"${STAGED}"*_2.f*q.gz 2>/dev/null | head -1)
+        if [[ -s "${R1:-}" && -s "${R2:-}" ]]; then
+            printf '%s\t%s\t%s\n' "$NEW" "$R1" "$R2" >> "$MANIFEST"
+            echo "  substituted $NEW <- $STAGED"
+        else
+            echo "ERROR: staged reads for $STAGED not found under $REPEAT_DIR" >&2
+            echo "       check staged_manifest.tsv for the real file names" >&2
+            exit 1
+        fi
+    done
+
+    echo "manifest built: $(wc -l < "${MANIFEST}.raw") -> $(wc -l < "$MANIFEST")"
 fi
 N=$(wc -l < "$MANIFEST")
 echo "manifest: $MANIFEST  ($N samples)"
+if (( N != 756 )); then
+    echo "WARNING: expected 756 samples, got $N. Check the FOFN and the"
+    echo "         exclusion list before trusting any downstream percentage."
+fi
 
 # ============================================================
 # 5. Per-sample profiling (array)
@@ -137,26 +179,24 @@ echo "  per-sample JSONs found: $n_json"
 (( n_json > 0 )) || { echo "ERROR: nothing to collate" >&2; exit 1; }
 
 cd "$RUN_DIR"
-tb-profiler collate --dir "${OUT_DIR}/results" --prefix eth763
+tb-profiler collate --dir "${OUT_DIR}/results" --prefix eth756
 
 echo "--- outputs ---"
-ls -lh eth763* 2>/dev/null
+ls -lh eth756* 2>/dev/null
 echo
 echo "The file to hand to the resistance recalculation is:"
-echo "  ${RUN_DIR}/eth763.variants.txt"
+echo "  ${RUN_DIR}/eth756.variants.txt"
 echo
-if [[ -s "$KEEP_LIST" ]]; then
-    echo "Subsetting to the $(wc -l < "$KEEP_LIST") analysis isolates:"
-    head -1 eth763.variants.txt > eth763.variants.756.txt
-    awk -F'\t' 'NR==FNR{k[$1];next} FNR>1 && ($1 in k)' \
-        "$KEEP_LIST" eth763.variants.txt >> eth763.variants.756.txt
-    echo "  -> eth763.variants.756.txt ($(($(wc -l < eth763.variants.756.txt)-1)) rows)"
-    head -1 eth763.txt > eth763.756.txt
-    awk -F'\t' 'NR==FNR{k[$1];next} FNR>1 && ($1 in k)' \
-        "$KEEP_LIST" eth763.txt >> eth763.756.txt
-    echo "  -> eth763.756.txt ($(($(wc -l < eth763.756.txt)-1)) isolates)"
-else
-    echo "NOTE: no keep list at $KEEP_LIST -- collate covers all profiled samples."
-    echo "      Build it first:  cat analysis/excluded_mixed.txt analysis/excluded_duplicates.txt"
+n_coll=$(($(wc -l < eth756.txt) - 1))
+echo "isolates collated: $n_coll"
+if (( n_coll != 756 )); then
+    echo "WARNING: $n_coll isolates collated, not 756. If this run reused an"
+    echo "         existing results/ directory it may still hold the excluded"
+    echo "         and contaminated samples. Check for these before using any"
+    echo "         denominator:"
+    for s in P35R P51R P171R P56R P67R P86R E12R \
+             ERR7737851 ERR7737906 ERR7737694; do
+        [[ -e "${OUT_DIR}/results/${s}.results.json" ]] && echo "    STALE: $s"
+    done
 fi
 echo "[$(date -Is)] collate complete"
