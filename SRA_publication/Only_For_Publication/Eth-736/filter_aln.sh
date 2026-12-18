@@ -1,12 +1,14 @@
 #!/bin/bash
-#SBATCH --job-name=eth751
+#SBATCH --job-name=eth751-filter-aln
 #SBATCH --partition=batch
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=16
 #SBATCH --mem=60G
 #SBATCH --time=12:00:00
-#SBATCH --output=rebuild_751.%j.out
-#SBATCH --error=rebuild_751.%j.err
+#SBATCH --output=/scratch/ma95362/Eth_dataset_763/bactopia_run/logs/rebuild_751.%j.out
+#SBATCH --error=/scratch/ma95362/Eth_dataset_763/bactopia_run/logs/rebuild_751.%j.err
+#SBATCH --mail-type=END,FAIL
+#SBATCH --mail-user=ma95362@uga.edu
 #
 # Rebuild the ETH analysis at N = 751, dropping the five isolates that meet
 # the allele-dropout exclusion criterion.
