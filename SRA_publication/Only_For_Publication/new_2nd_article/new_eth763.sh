@@ -13,7 +13,8 @@
 set -euo pipefail
 
 # Source and destination directories
-SOURCE="/scratch/ma95362/Eth_dataset_763/bactopia_run/results"
+#SOURCE="/scratch/ma95362/Eth_dataset_763/bactopia_run/results"
+SOURCE="/scratch/ma95362/Eth_repeat_check/bactopia/results/selected"
 DEST="/scratch/ma95362/new_eth763"
 
 echo "=========================================="
