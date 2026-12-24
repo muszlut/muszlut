@@ -64,4 +64,3 @@ echo "Transfer completed!"
 echo "Directories copied: $COUNT / $TOTAL"
 echo "Date completed: $(date)"
 echo "=========================================="
-```
