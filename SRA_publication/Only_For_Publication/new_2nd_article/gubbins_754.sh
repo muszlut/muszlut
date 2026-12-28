@@ -1,62 +1,108 @@
 #!/bin/bash
-#SBATCH --job-name=gubbins754
+#SBATCH --job-name=eth754-gubbins
 #SBATCH --partition=batch
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=16
-#SBATCH --mem=120G
+#SBATCH --cpus-per-task=2
+#SBATCH --mem=8G
 #SBATCH --time=72:00:00
-#SBATCH --output=/scratch/ma95362/new_eth763/gubbins/logs/gubbins754.%j.out
-#SBATCH --error=/scratch/ma95362/new_eth763/gubbins/logs/gubbins754.%j.err
+#SBATCH --output=/scratch/ma95362/new_eth763/snippy754/logs/gubbins754.%j.out
+#SBATCH --error=/scratch/ma95362/new_eth763/snippy754/logs/gubbins754.%j.err
 #SBATCH --mail-type=END,FAIL
 #SBATCH --mail-user=ma95362@uga.edu
+#
+# Recombination-filtering sensitivity analysis (Reviewer 1, comment 9).
+#
+# This is snippy754.sh with ONE line removed: --skip_recombination. Bactopia
+# then runs Gubbins as it does by default, which is what the first manuscript
+# used. Everything else -- reference, mask, mask character, resources,
+# profile -- is byte-identical, so the only difference between this run and
+# the primary analysis is the recombination filter.
+#
+# NXF_WORK is unchanged, so -resume reuses the cached per-sample SNIPPY_RUN
+# results: only snippy-core, Gubbins and IQ-TREE re-run.
+#
+# --outdir is also unchanged. Bactopia writes each run into its own
+# bactopia-runs/snippy-<timestamp>/ directory, so the primary results in
+# snippy-20261224-112337 are not touched.
+#
+set -uo pipefail
 
-set -euo pipefail
+module load Mamba/23.11.0-0
+source activate bactopia4
 
-WORK=/scratch/ma95362/new_eth763/gubbins
-ALN_GZ=$(find /scratch/ma95362/new_eth763/snippy754 -name 'core-snp.full.aln.gz' | head -1)
-THREADS=${SLURM_CPUS_PER_TASK:-16}
+REF=/scratch/ma95362/ref/H37Rv_NC_000962.3.gbk
+MASK=/scratch/ma95362/ref/h37rv_mask.bed
+IN=/scratch/ma95362/new_eth763
+OUT=/scratch/ma95362/new_eth763/snippy754
 
-mkdir -p "$WORK/logs"
-cd "$WORK"
+mkdir -p "$OUT/logs"
+cd "$OUT" || exit 1
 
-# ---- preflight ---------------------------------------------------------
-if [[ -z "${ALN_GZ:-}" ]]; then
-  echo "ERROR: core-snp.full.aln.gz not found under snippy754" >&2
-  exit 1
+export NXF_WORK="$OUT/work"
+export NXF_HOME="$OUT/.nextflow_home"
+export NXF_OPTS='-Xms1g -Xmx4g'
+
+# ---- preflight: fail loudly rather than 755 jobs later -------------------
+die () { echo "PREFLIGHT FAILED: $*" >&2; exit 1; }
+[ -s "$REF" ]  || die "reference missing: $REF"
+[ -s "$MASK" ] || die "mask missing: $MASK"
+[ -d "$IN" ]   || die "bactopia results missing: $IN"
+[ -d "$NXF_WORK" ] || die "work directory missing: $NXF_WORK -- without it every
+       sample re-runs from scratch instead of resuming"
+
+V=~/.bactopia/conda/bioconda--bactopia-variants-1.0.4-bioconda--htslib-1.14
+REFCTG=$(PATH=$V/bin:$PATH perl "$V/bin/any2fasta" "$REF" 2>/dev/null \
+         | awk '/^>/{sub(/^>/,""); print $1; exit}')
+MASKCTG=$(cut -f1 "$MASK" | sort -u)
+echo "reference contig : '$REFCTG'"
+echo "mask contig(s)   : '$MASKCTG'"
+[ "$REFCTG" = "$MASKCTG" ] || die "contig mismatch -- snippy-core would mask nothing"
+
+N_IN=$(ls -d "$IN"/*/main/qc 2>/dev/null | wc -l)
+echo "samples with bactopia qc output: $N_IN"
+[ "$N_IN" -gt 0 ] || die "no bactopia sample directories found under $IN"
+
+# record which run directories exist now, so the new one is identifiable after
+echo "--- bactopia-runs present before launch ---"
+ls -1 "$OUT/full/bactopia-runs" 2>/dev/null
+
+echo; echo "======== launching (recombination filtering ON) ========"; date
+
+bactopia \
+  --wf snippy \
+  --bactopia "$IN" \
+  --reference "$REF" \
+  --snippy_core_mask "$MASK" \
+  --snippy_core_mask_char N \
+  --max_cpus 8 \
+  --max_memory 32.GB \
+  --max_time 12.h \
+  -profile slurm \
+  -resume \
+  --outdir "$OUT/full"
+RC=$?
+
+echo; echo "======== finished rc=$RC ========"; date
+
+# ---- what came out -------------------------------------------------------
+echo; echo "--- bactopia-runs present after ---"
+ls -1rt "$OUT/full/bactopia-runs" 2>/dev/null
+NEWDIR=$(ls -1dt "$OUT/full/bactopia-runs"/snippy-* 2>/dev/null | head -1)
+echo "newest run directory: $NEWDIR"
+echo; echo "--- files in it ---"
+ls -la "$NEWDIR" 2>/dev/null
+
+# Gubbins output confirms the filter actually ran
+echo; echo "--- recombination-filtered products ---"
+find "$NEWDIR" -maxdepth 2 \( -name '*FINAL*' -o -name '*gubbins*' \
+     -o -name '*recombination*' \) 2>/dev/null | head
+
+ALN=$(find "$NEWDIR" -maxdepth 2 -name 'core-snp.full*.aln*' 2>/dev/null | head -1)
+if [ -n "$ALN" ]; then
+  echo; echo "--- alignment: $ALN ---"
+  case "$ALN" in
+    *.gz) zcat "$ALN" | grep -c '^>' ;;
+    *)         grep -c '^>' "$ALN" ;;
+  esac
 fi
-echo "alignment : $ALN_GZ"
-
-if ! command -v run_gubbins.py >/dev/null 2>&1; then
-  echo "ERROR: run_gubbins.py not on PATH. Activate the env that has Gubbins" >&2
-  echo "       (try: mamba env list; conda activate bactopia4)" >&2
-  exit 1
-fi
-run_gubbins.py --version || true
-
-if [[ ! -s core.full.aln ]]; then
-  echo "decompressing..."
-  gunzip -c "$ALN_GZ" > core.full.aln
-fi
-NTAX=$(grep -c '^>' core.full.aln)
-LEN=$(awk 'NR==2{print length($0)}' core.full.aln)
-echo "taxa: $NTAX   alignment length: $LEN"
-# the primary analysis ran on 754 isolates plus the snippy Reference
-if [[ "$NTAX" -ne 755 ]]; then
-  echo "ERROR: expected 755 sequences (754 isolates + Reference), got $NTAX" >&2
-  exit 1
-fi
-
-# ---- Gubbins -----------------------------------------------------------
-# --threads: shared-memory only, so it must not exceed cpus-per-task.
-# Masked sites are N and are treated as missing data, exactly as in the
-# primary analysis.
-echo "starting Gubbins at $(date)"
-run_gubbins.py \
-  --prefix gubbins754 \
-  --threads "$THREADS" \
-  --tree-builder raxml \
-  --filter-percentage 25 \
-  core.full.aln
-
-echo "Gubbins finished at $(date)"
-ls -la gubbins754*
+exit $RC
