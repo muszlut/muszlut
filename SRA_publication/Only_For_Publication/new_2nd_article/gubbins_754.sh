@@ -34,6 +34,7 @@ REF=/scratch/ma95362/ref/H37Rv_NC_000962.3.gbk
 MASK=/scratch/ma95362/ref/h37rv_mask.bed
 IN=/scratch/ma95362/new_eth763
 OUT=/scratch/ma95362/new_eth763/snippy754
+CFG=/scratch/ma95362/ref/sapelo2.config
 
 mkdir -p "$OUT/logs"
 cd "$OUT" || exit 1
@@ -47,6 +48,8 @@ die () { echo "PREFLIGHT FAILED: $*" >&2; exit 1; }
 [ -s "$REF" ]  || die "reference missing: $REF"
 [ -s "$MASK" ] || die "mask missing: $MASK"
 [ -d "$IN" ]   || die "bactopia results missing: $IN"
+# bactopia 4.1.0 ships no slurm profile; the executor comes from this file
+[ -s "$CFG" ]  || die "nextflow config missing: $CFG"
 [ -d "$NXF_WORK" ] || die "work directory missing: $NXF_WORK -- without it every
        sample re-runs from scratch instead of resuming"
 
@@ -77,7 +80,7 @@ bactopia \
   --max_cpus 8 \
   --max_memory 32.GB \
   --max_time 12.h \
-  -profile slurm \
+  -c "$CFG" \
   -resume \
   --outdir "$OUT/full"
 RC=$?
