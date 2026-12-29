@@ -13,42 +13,45 @@
 # Recovers the one output lost when IQ-TREE took the pipeline down: the
 # pairwise SNP distance matrix of the Gubbins-masked alignment.
 #
-# This is GUBBINS:SNPDISTS:SNPDISTS_MODULE, run by hand with the same binary,
-# the same conda environment and the same arguments bactopia staged for it
-# (work/31/349afb230074c0c78de7c60978a9bf/.command.sh). snp-dists is
-# deterministic, so -j only changes wall time, not the matrix; the script
-# falls back to single-threaded if 1.2.0 rejects the flag.
+# This is GUBBINS:SNPDISTS:SNPDISTS_MODULE, run by hand with the same binary
+# and the same argument bactopia staged for it
+# (work/31/349afb230074c0c78de7c60978a9bf/.command.sh).
+#
+# NO module load, NO conda activate. A batch job does not source .bashrc, so
+# the `conda` shell function does not exist there, and lmod was unavailable on
+# the assigned node. snp-dists is a compiled binary inside the environment, so
+# it is called by absolute path with the environment's lib on the loader path.
+# snp-dists is deterministic: -j changes wall time, not the matrix.
 #
 set -uo pipefail
 
 RUN=/scratch/ma95362/new_eth763/snippy754/full/bactopia-runs/snippy-20261228-065818
 ENV=/home/ma95362/.bactopia/conda/bioconda--snp-dists-1.2.0
+SD="$ENV/bin/snp-dists"
 ALN="$RUN/core-snp.masked.aln.gz"
 OUT="$RUN/core-snp.masked.distance.tsv"
+STATS="$RUN/gubbins/core-snp.per_branch_statistics.csv"
 
 die () { echo "PREFLIGHT FAILED: $*" >&2; exit 1; }
 [ -s "$ALN" ] || die "masked alignment missing: $ALN"
-[ -d "$ENV" ] || die "snp-dists conda env missing: $ENV"
+[ -x "$SD" ]  || die "snp-dists binary not executable: $SD"
 [ -s "$RUN/core-snp.distance.tsv" ] || die "primary matrix missing in the same run dir"
-# refuse to clobber a complete matrix from an earlier attempt
 if [ -s "$OUT" ]; then
   echo "NOTE: $OUT already exists ($(wc -l < "$OUT") lines). Moving it aside."
   mv "$OUT" "$OUT.$(date +%Y%m%d-%H%M%S).bak"
 fi
 
-module load Mamba/23.11.0-0
-source "$(conda info --json | awk '/conda_prefix/ { gsub(/"|,/, "", $2); print $2 }')/bin/activate" "$ENV" \
-  || die "could not activate $ENV"
-command -v snp-dists >/dev/null || die "snp-dists not on PATH after activation"
-echo "snp-dists: $(snp-dists -v 2>&1)"
+export LD_LIBRARY_PATH="$ENV/lib:${LD_LIBRARY_PATH:-}"
+echo "snp-dists: $("$SD" -v 2>&1)" || die "snp-dists will not run -- check LD_LIBRARY_PATH"
 echo "alignment: $ALN"
+echo "threads  : ${SLURM_CPUS_PER_TASK:-1}"
 date
 
 cd "$RUN" || exit 1
-if ! snp-dists -j "${SLURM_CPUS_PER_TASK:-1}" core-snp.masked.aln.gz > "$OUT" 2> "$OUT.log"; then
+if ! "$SD" -j "${SLURM_CPUS_PER_TASK:-1}" core-snp.masked.aln.gz > "$OUT" 2> "$OUT.log"; then
   echo "-j rejected or run failed; retrying single-threaded as bactopia invoked it"
   cat "$OUT.log"
-  snp-dists core-snp.masked.aln.gz > "$OUT" 2> "$OUT.log" || die "snp-dists failed"
+  "$SD" core-snp.masked.aln.gz > "$OUT" 2> "$OUT.log" || die "snp-dists failed"
 fi
 cat "$OUT.log"
 date
@@ -61,43 +64,50 @@ NR_OLD=$(wc -l < "$RUN/core-snp.distance.tsv")
 echo
 echo "filtered matrix : $NR_NEW rows x $NF_NEW cols"
 echo "primary  matrix : $NR_OLD rows x $NF_OLD cols"
-[ "$NR_NEW" = "$NR_OLD" ] && [ "$NF_NEW" = "$NF_OLD" ] \
-  || echo "*** WARNING: dimensions differ -- do not run the comparison until this is understood ***"
-# identical label sets, in the same order, or the comparison is not like-for-like
-diff <(cut -f1 "$OUT") <(cut -f1 "$RUN/core-snp.distance.tsv") >/dev/null \
-  && echo "row labels: identical to the primary matrix" \
-  || echo "*** WARNING: row labels differ from the primary matrix ***"
+if [ "$NR_NEW" = "$NR_OLD" ] && [ "$NF_NEW" = "$NF_OLD" ]; then
+  echo "dimensions: match"
+else
+  echo "*** WARNING: dimensions differ -- do not run the comparison yet ***"
+fi
+if diff <(cut -f1 "$OUT") <(cut -f1 "$RUN/core-snp.distance.tsv") >/dev/null; then
+  echo "row labels: identical to the primary matrix, same order"
+else
+  echo "*** WARNING: row labels differ from the primary matrix ***"
+fi
 
-# ---- what Gubbins actually removed ---------------------------------------
+# ---- what Gubbins actually removed (awk: python3 is not guaranteed here) --
 echo
-echo "--- recombination summary (per_branch_statistics.csv) ---"
-python3 - "$RUN/gubbins/core-snp.per_branch_statistics.csv" <<'PY'
-import csv, sys
-rows = list(csv.DictReader(open(sys.argv[1]), delimiter='\t'))
-if not rows:
-    rows = list(csv.DictReader(open(sys.argv[1])))
-def col(*names):
-    for n in names:
-        if rows and n in rows[0]: return n
-    return None
-k_blocks = col('Num of Recombination Blocks','Number of Recombination Blocks')
-k_in     = col('Num of SNPs Inside Recombinations','Number of SNPs Inside Recombinations')
-k_out    = col('Num of SNPs Outside Recombinations','Number of SNPs Outside Recombinations')
-k_bases  = col('Bases in Recombinations')
-print(f'branches analysed      : {len(rows)}')
-print(f'columns                : {list(rows[0].keys()) if rows else "none"}')
-def total(k):
-    if not k: return None
-    t = 0
-    for r in rows:
-        try: t += float(r[k] or 0)
-        except ValueError: pass
-    return t
-b, si, so, bb = total(k_blocks), total(k_in), total(k_out), total(k_bases)
-if b  is not None: print(f'recombination blocks   : {b:,.0f}')
-if bb is not None: print(f'bases in recombinations: {bb:,.0f}')
-if si is not None and so is not None and so:
-    print(f'SNPs inside / outside  : {si:,.0f} / {so:,.0f}   r/m = {si/so:.4f}')
-PY
+echo "--- recombination summary ---"
+if [ -s "$STATS" ]; then
+  echo "header: $(head -1 "$STATS")"
+  awk -F'\t' '
+    NR==1 {
+      for (i=1; i<=NF; i++) {
+        h=$i; gsub(/^[ \t"]+|[ \t"]+$/, "", h)
+        if (h ~ /Inside Recombination/)  ci=i
+        if (h ~ /Outside Recombination/) co=i
+        if (h ~ /Recombination Blocks/)  cb=i
+        if (h ~ /^Bases in Recombinations/) cx=i
+      }
+      next
+    }
+    { n++
+      if (ci) si += $ci
+      if (co) so += $co
+      if (cb) nb += $cb
+      if (cx) bx += $cx }
+    END {
+      printf "branches analysed       : %d\n", n
+      if (cb) printf "recombination blocks    : %d\n", nb
+      if (cx) printf "bases in recombinations : %d\n", bx
+      if (ci && co && so > 0)
+        printf "SNPs inside / outside   : %d / %d   r/m = %.4f\n", si, so, si/so
+      else if (ci && co)
+        printf "SNPs inside / outside   : %d / %d\n", si, so
+      if (!ci) print "(could not locate the inside/outside SNP columns -- send me the header)"
+    }' "$STATS"
+else
+  echo "per_branch_statistics.csv not found at $STATS"
+fi
 echo
 echo "DONE: $OUT"
