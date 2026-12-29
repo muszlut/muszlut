@@ -2,7 +2,7 @@
 #SBATCH --job-name=eth754-maskdist
 #SBATCH --partition=batch
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=8
+#SBATCH --cpus-per-task=1
 #SBATCH --mem=24G
 #SBATCH --time=12:00:00
 #SBATCH --output=/scratch/ma95362/new_eth763/snippy754/logs/maskdist.%j.out
@@ -44,35 +44,42 @@ fi
 export LD_LIBRARY_PATH="$ENV/lib:${LD_LIBRARY_PATH:-}"
 echo "snp-dists: $("$SD" -v 2>&1)" || die "snp-dists will not run -- check LD_LIBRARY_PATH"
 echo "alignment: $ALN"
-echo "threads  : ${SLURM_CPUS_PER_TASK:-1}"
+echo "threads  : 1 (single-threaded by design -- see note below)"
 date
 
 cd "$RUN" || exit 1
-if ! "$SD" -j "${SLURM_CPUS_PER_TASK:-1}" core-snp.masked.aln.gz > "$OUT" 2> "$OUT.log"; then
-  echo "-j rejected or run failed; retrying single-threaded as bactopia invoked it"
-  cat "$OUT.log"
-  "$SD" core-snp.masked.aln.gz > "$OUT" 2> "$OUT.log" || die "snp-dists failed"
-fi
+# SINGLE-THREADED, exactly as bactopia staged it. Parallel output was tried on
+# 2026-12-29 (job 51580561) and produced a structurally corrupt matrix:
+# interleaved writes concatenated sample labels and left some rows without one.
+# The distance computation is deterministic; the output serialisation is not.
+"$SD" core-snp.masked.aln.gz > "$OUT" 2> "$OUT.log" || die "snp-dists failed"
 cat "$OUT.log"
 date
 
 # ---- verify the matrix is complete and comparable to the primary ----------
-NF_NEW=$(head -1 "$OUT" | awk -F'\t' '{print NF}')
-NR_NEW=$(wc -l < "$OUT")
-NF_OLD=$(head -1 "$RUN/core-snp.distance.tsv" | awk -F'\t' '{print NF}')
-NR_OLD=$(wc -l < "$RUN/core-snp.distance.tsv")
+PRIM="$RUN/core-snp.distance.tsv"
+WANT=$(head -1 "$PRIM" | awk -F'\t' '{print NF}')
 echo
-echo "filtered matrix : $NR_NEW rows x $NF_NEW cols"
-echo "primary  matrix : $NR_OLD rows x $NF_OLD cols"
-if [ "$NR_NEW" = "$NR_OLD" ] && [ "$NF_NEW" = "$NF_OLD" ]; then
-  echo "dimensions: match"
+echo "expected field count per row (from the primary matrix): $WANT"
+
+awk -F'\t' -v want="$WANT" '
+  NF != want { bad++; if (bad <= 5) printf "  row %d has %d fields\n", NR, NF }
+  END { printf "rows with wrong field count : %d of %d\n", bad+0, NR }
+' "$OUT"
+
+awk -F'\t' '$1 == "" { bad++ }
+  END { printf "rows with an empty label    : %d\n", bad+0 }' "$OUT"
+
+awk -F'\t' 'NR > 1 { if ($(NR) != 0) { bad++; if (bad <= 3) printf "  row %d: diagonal = %s\n", NR, $(NR) } }
+  END { printf "non-zero diagonal entries   : %d\n", bad+0 }' "$OUT"
+
+if diff <(tail -n +2 "$OUT" | cut -f1) <(tail -n +2 "$PRIM" | cut -f1) >/dev/null; then
+  echo "sample labels               : identical to the primary, same order"
+elif diff <(tail -n +2 "$OUT" | cut -f1 | sort) <(tail -n +2 "$PRIM" | cut -f1 | sort) >/dev/null; then
+  echo "sample labels               : same SET as the primary, DIFFERENT order"
+  echo "  (the comparison must key by label, not position)"
 else
-  echo "*** WARNING: dimensions differ -- do not run the comparison yet ***"
-fi
-if diff <(cut -f1 "$OUT") <(cut -f1 "$RUN/core-snp.distance.tsv") >/dev/null; then
-  echo "row labels: identical to the primary matrix, same order"
-else
-  echo "*** WARNING: row labels differ from the primary matrix ***"
+  echo "*** WARNING: sample label set differs from the primary matrix ***"
 fi
 
 # ---- what Gubbins actually removed (awk: python3 is not guaranteed here) --
